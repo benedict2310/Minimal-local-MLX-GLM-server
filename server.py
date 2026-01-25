@@ -454,6 +454,26 @@ def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
             except Exception:
                 parsed = cleaned
             args[key.strip()] = parsed
+        if args:
+            return args
+
+        brace_start = raw.find("{")
+        brace_end = raw.rfind("}")
+        if brace_start != -1 and brace_end > brace_start:
+            candidate = raw[brace_start : brace_end + 1]
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+
+        match_path = re.search(r"(?:^|\n)\s*path\s*[:=]\s*(.+)", raw)
+        if match_path:
+            args["path"] = match_path.group(1).strip().strip("\"'")
+        match_content = re.search(r"(?:^|\n)\s*content\s*[:=]\s*(.+)", raw, re.DOTALL)
+        if match_content:
+            args["content"] = match_content.group(1).strip()
         return args
 
     def repl(match: re.Match) -> str:
@@ -476,6 +496,14 @@ def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
         if repl_match:
             repl(repl_match)
         cleaned = head
+    if DEBUG_HTTP and tool_calls:
+        for tc in tool_calls:
+            args = tc.get("function", {}).get("arguments", "")
+            logger.info(
+                "Parsed tool_call name=%s args_len=%d",
+                tc.get("function", {}).get("name"),
+                len(args),
+            )
     return cleaned.strip(), tool_calls
 
 
