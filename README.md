@@ -41,6 +41,15 @@ source .venv/bin/activate
 HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download mlx-community/GLM-4.7-Flash-4bit
 ```
 
+CLI mode (choose model + preload before serving):
+
+```bash
+source .venv/bin/activate
+python server.py --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --preload --port 11434
+```
+
+Downloads resume by default; use `--no-resume` to force a fresh download.
+
 ## API examples
 
 Generate:

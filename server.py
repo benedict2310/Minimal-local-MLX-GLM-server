@@ -1,3 +1,4 @@
+import argparse
 import json
 import logging
 import os
@@ -173,6 +174,23 @@ def _split_thinking(text: str) -> Tuple[str, str]:
         before, remainder = text.split("<think>", 1)
         return remainder.strip(), before.strip()
     return "", text
+
+
+def _preload_model(model_name: str, resume: bool) -> None:
+    try:
+        from huggingface_hub import snapshot_download
+    except Exception as exc:
+        logger.warning("Model preload skipped (huggingface_hub unavailable): %s", exc)
+        return
+
+    logger.info("Preloading model %s (resume=%s)", model_name, resume)
+    kwargs: Dict[str, Any] = {}
+    if not resume:
+        kwargs["force_download"] = True
+    else:
+        kwargs["resume_download"] = True
+    snapshot_download(repo_id=model_name, **kwargs)
+    logger.info("Model preload complete: %s", model_name)
 
 
 def _truncate_bytes(value: bytes, limit: int) -> str:
@@ -1056,3 +1074,55 @@ async def openai_chat_completions(request: OpenAIChatRequest):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the local MLX GLM server.")
+    parser.add_argument(
+        "--model",
+        default=os.getenv("GLM_MODEL", DEFAULT_MODEL),
+        help="Hugging Face model id (default: env GLM_MODEL or built-in default).",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.getenv("GLM_HOST", "127.0.0.1"),
+        help="Bind host (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("GLM_PORT", "11434")),
+        help="Bind port (default: 11434).",
+    )
+    parser.add_argument(
+        "--preload",
+        action="store_true",
+        help="Download the model before starting the server.",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Disable resume for model download (forces a fresh download).",
+    )
+    return parser
+
+
+def main() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    global DEFAULT_MODEL
+    if args.model:
+        DEFAULT_MODEL = args.model
+        os.environ["GLM_MODEL"] = args.model
+
+    if args.preload:
+        _preload_model(args.model, resume=not args.no_resume)
+
+    import uvicorn
+
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
