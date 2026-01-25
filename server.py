@@ -446,7 +446,7 @@ def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
     def parse_args(raw: str) -> Dict[str, Any]:
         args: Dict[str, Any] = {}
         for key, value in re.findall(
-            r"<arg_key>(.*?)</arg_key>\\s*<arg_value>(.*?)</arg_value>", raw, re.DOTALL
+            r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", raw, re.DOTALL
         ):
             cleaned = value.strip()
             try:
