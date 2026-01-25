@@ -1,0 +1,130 @@
+# local-glm (mlx + Ollama-like API)
+
+Run the mlx-accelerated GLM model behind an Ollama-style HTTP API, with
+OpenAI-compatible endpoints for common tooling.
+
+## Requirements
+
+- macOS with Apple Silicon (MLX runtime).
+- Python 3.12+ recommended.
+
+## Features
+
+- Ollama-style endpoints: `/api/generate`, `/api/chat`.
+- OpenAI-compatible endpoints: `/v1/chat/completions`, `/v1/completions`,
+  `/v1/responses`, `/v1/models`.
+- Streaming responses with SSE or NDJSON depending on endpoint.
+
+## Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Run
+
+```bash
+export GLM_MODEL="mlx-community/GLM-4.7-Flash-4bit"
+PORT=11434
+uvicorn server:app --host 127.0.0.1 --port "$PORT"
+```
+
+If Ollama is already using `11434`, pick another port (example: `PORT=11435`).
+
+The first request will download the model into your Hugging Face cache. If you want
+to pre-download it:
+
+```bash
+source .venv/bin/activate
+HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download mlx-community/GLM-4.7-Flash-4bit
+```
+
+## API examples
+
+Generate:
+
+```bash
+curl -N http://127.0.0.1:${PORT:-11434}/api/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","prompt":"Write a haiku about macOS.","stream":true}'
+```
+
+Chat:
+
+```bash
+curl -N http://127.0.0.1:${PORT:-11434}/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","messages":[{"role":"system","content":"You are concise."},{"role":"user","content":"Give me 3 bullet points about MLX."}],"stream":true}'
+```
+
+OpenAI-compatible chat (OpenAI `/v1/chat/completions`):
+
+```bash
+curl -N http://127.0.0.1:${PORT:-11434}/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","messages":[{"role":"user","content":"Say hello in one short sentence."}],"stream":false}'
+```
+
+OpenAI-compatible completion (OpenAI `/v1/completions`):
+
+```bash
+curl -N http://127.0.0.1:${PORT:-11434}/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","prompt":"Write a short greeting.","stream":false}'
+```
+
+OpenAI-compatible responses (OpenAI `/v1/responses`):
+
+```bash
+curl -N http://127.0.0.1:${PORT:-11434}/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","input":"Say hello in one short sentence.","stream":false}'
+```
+
+List models (OpenAI `/v1/models`):
+
+```bash
+curl -s http://127.0.0.1:${PORT:-11434}/v1/models
+```
+
+## pi harness (working config)
+
+The pi harness worked using the OpenAI completions API type. Example
+`~/.pi/agent/models.json` entry:
+
+```json
+{
+  "providers": {
+    "local-server": {
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "apiKey": "local",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "mlx-community/GLM-4.7-Flash-4bit",
+          "name": "GLM 4.7 Flash (Local)",
+          "reasoning": false,
+          "input": ["text"],
+          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+          "contextWindow": 32000,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}
+```
+
+Note: pi's `openai-responses` payload currently includes newer fields like
+`stream_options` and `store`, which this server may not fully honor yet. If you
+see 422 errors, use `openai-completions` as shown above.
+
+## Configuration
+
+- `GLM_MODEL`: model id (default `mlx-community/GLM-4.7-Flash-4bit`)
+- `GLM_MAX_TOKENS`: max new tokens (default `256`)
+- `GLM_TEMPERATURE`: default temperature (default `0.7`)
+- `GLM_TOP_P`: default top-p (default `0.9`)
+- `GLM_REP_PENALTY`: default repetition penalty (default `1.0`)

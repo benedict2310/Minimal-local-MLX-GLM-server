@@ -1,0 +1,791 @@
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Union
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict
+
+
+DEFAULT_MODEL = os.getenv("GLM_MODEL", "mlx-community/GLM-4.7-Flash-4bit")
+DEFAULT_MAX_TOKENS = int(os.getenv("GLM_MAX_TOKENS", "256"))
+DEFAULT_TEMPERATURE = float(os.getenv("GLM_TEMPERATURE", "0.7"))
+DEFAULT_TOP_P = float(os.getenv("GLM_TOP_P", "0.9"))
+DEFAULT_REP_PENALTY = float(os.getenv("GLM_REP_PENALTY", "1.0"))
+
+app = FastAPI(title="local-glm-ollama")
+
+_model = None
+_tokenizer = None
+_model_name = None
+
+
+class GenerateRequest(BaseModel):
+    model: Optional[str] = None
+    prompt: str
+    stream: bool = True
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    options: Optional[Dict[str, Any]] = None
+    stop: Optional[List[str]] = None
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    model: Optional[str] = None
+    messages: List[ChatMessage]
+    stream: bool = True
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    options: Optional[Dict[str, Any]] = None
+    stop: Optional[List[str]] = None
+
+
+class OpenAIChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    role: str
+    content: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    name: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
+
+
+class OpenAIChatRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: Optional[str] = None
+    messages: List[OpenAIChatMessage]
+    stream: bool = False
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
+    stop: Optional[Union[str, List[str]]] = None
+    n: Optional[int] = None
+    stream_options: Optional[Dict[str, Any]] = None
+    store: Optional[bool] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    parallel_tool_calls: Optional[bool] = None
+    response_format: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
+    user: Optional[str] = None
+    seed: Optional[int] = None
+    frequency_penalty: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    logit_bias: Optional[Dict[str, Any]] = None
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = None
+
+
+class OpenAICompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: Optional[str] = None
+    prompt: Union[str, List[str]]
+    stream: bool = False
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    stop: Optional[Union[str, List[str]]] = None
+    n: Optional[int] = None
+    stream_options: Optional[Dict[str, Any]] = None
+    store: Optional[bool] = None
+    metadata: Optional[Dict[str, Any]] = None
+    user: Optional[str] = None
+    seed: Optional[int] = None
+    frequency_penalty: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    logit_bias: Optional[Dict[str, Any]] = None
+    logprobs: Optional[int] = None
+
+
+class OpenAIResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: Optional[str] = None
+    input: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    stream: bool = False
+    max_output_tokens: Optional[int] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    store: Optional[bool] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class ModelInfo(BaseModel):
+    name: str
+    modified_at: str
+    size: int
+    digest: str
+    details: Dict[str, Any]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _now_unix() -> int:
+    return int(time.time())
+
+
+def _get_model_name(requested: Optional[str]) -> str:
+    return requested or DEFAULT_MODEL
+
+
+def _get_options(opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return opts or {}
+
+
+def _first_present(*values, default=None):
+    for value in values:
+        if value is not None:
+            return value
+    return default
+
+
+def _load_model(model_name: str):
+    global _model, _tokenizer, _model_name
+    if _model is not None and _tokenizer is not None and _model_name == model_name:
+        return _model, _tokenizer
+
+    from mlx_lm import load  # Local import to keep module import fast.
+
+    _model, _tokenizer = load(model_name)
+    _model_name = model_name
+    return _model, _tokenizer
+
+
+def _apply_stop_sequences(text: str, stops: Optional[List[str]]) -> str:
+    if not stops:
+        return text
+    earliest = None
+    for stop in stops:
+        idx = text.find(stop)
+        if idx == -1:
+            continue
+        if earliest is None or idx < earliest:
+            earliest = idx
+    if earliest is None:
+        return text
+    return text[:earliest]
+
+
+def _split_stream_chunks(text: str) -> Iterable[str]:
+    # Split into word-like chunks while preserving whitespace.
+    for chunk in re.split(r"(\s+)", text):
+        if chunk:
+            yield chunk
+
+
+def _build_chat_prompt(tokenizer, messages: List[ChatMessage]) -> str:
+    payload = [message.model_dump() for message in messages]
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            return tokenizer.apply_chat_template(
+                payload, tokenize=False, add_generation_prompt=True
+            )
+        except Exception:
+            pass
+
+    prompt_lines = []
+    for msg in payload:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        prompt_lines.append(f"{role}: {content}")
+    prompt_lines.append("assistant:")
+    return "\n".join(prompt_lines)
+
+
+def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
+    model, tokenizer = _load_model(model_name)
+
+    from mlx_lm import generate
+    import inspect
+
+    def run_with_kwargs(candidate_kwargs: Dict[str, Any]) -> str:
+        output = generate(model, tokenizer, prompt, **candidate_kwargs)
+        if output.startswith(prompt):
+            return output[len(prompt) :]
+        return output
+
+    # Newer mlx-lm versions use a sampler callable instead of temperature/top_p args.
+    try:
+        from mlx_lm.generate import generate_step
+        step_params = inspect.signature(generate_step).parameters
+    except Exception:
+        step_params = {}
+
+    if "sampler" in step_params:
+        try:
+            from mlx_lm.sample_utils import make_sampler
+
+            sampler = make_sampler(temp=params["temperature"], top_p=params["top_p"])
+            kwargs = {"max_tokens": params["max_tokens"], "sampler": sampler}
+            if "max_tokens" not in step_params and "max_new_tokens" in step_params:
+                kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
+            filtered = {key: value for key, value in kwargs.items() if key in step_params}
+            return run_with_kwargs(filtered)
+        except TypeError:
+            pass
+
+    kwargs = {
+        "max_tokens": params["max_tokens"],
+        "temperature": params["temperature"],
+        "top_p": params["top_p"],
+        "repetition_penalty": params["repetition_penalty"],
+    }
+    signature = inspect.signature(generate).parameters
+    if "max_tokens" not in signature and "max_new_tokens" in signature:
+        kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
+
+    try:
+        return run_with_kwargs(kwargs)
+    except TypeError:
+        fallback = {"max_tokens": params["max_tokens"]}
+        if "max_tokens" not in signature and "max_new_tokens" in signature:
+            fallback["max_new_tokens"] = fallback.pop("max_tokens")
+        return run_with_kwargs(fallback)
+
+
+def _resolve_params(
+    request_max_tokens: Optional[int],
+    request_temperature: Optional[float],
+    request_top_p: Optional[float],
+    options: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    opts = _get_options(options)
+    return {
+        "max_tokens": int(
+            _first_present(
+                request_max_tokens,
+                opts.get("num_predict"),
+                opts.get("max_tokens"),
+                default=DEFAULT_MAX_TOKENS,
+            )
+        ),
+        "temperature": float(
+            _first_present(
+                request_temperature, opts.get("temperature"), default=DEFAULT_TEMPERATURE
+            )
+        ),
+        "top_p": float(_first_present(request_top_p, opts.get("top_p"), default=DEFAULT_TOP_P)),
+        "repetition_penalty": float(
+            _first_present(
+                opts.get("repetition_penalty"),
+                opts.get("repeat_penalty"),
+                default=DEFAULT_REP_PENALTY,
+            )
+        ),
+    }
+
+
+def _normalize_stop_sequences(stop: Optional[Union[str, List[str]]]) -> Optional[List[str]]:
+    if stop is None:
+        return None
+    if isinstance(stop, list):
+        return stop
+    return [stop]
+
+
+def _generate_response_payload(
+    model_name: str,
+    chunk: str,
+    done: bool,
+    total_duration_ns: Optional[int] = None,
+    done_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "model": model_name,
+        "created_at": _now_iso(),
+        "response": chunk,
+        "done": done,
+    }
+    if done_reason is not None:
+        payload["done_reason"] = done_reason
+    if total_duration_ns is not None:
+        payload["total_duration"] = total_duration_ns
+    return payload
+
+
+def _generate_chat_payload(
+    model_name: str,
+    chunk: str,
+    done: bool,
+    total_duration_ns: Optional[int] = None,
+    done_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "model": model_name,
+        "created_at": _now_iso(),
+        "message": {"role": "assistant", "content": chunk},
+        "done": done,
+    }
+    if done_reason is not None:
+        payload["done_reason"] = done_reason
+    if total_duration_ns is not None:
+        payload["total_duration"] = total_duration_ns
+    return payload
+
+
+def _openai_chat_completion_payload(
+    model_name: str,
+    content: str,
+    created: int,
+    finish_reason: str = "stop",
+) -> Dict[str, Any]:
+    return {
+        "id": f"chatcmpl-{uuid4().hex}",
+        "object": "chat.completion",
+        "created": created,
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+
+
+def _openai_completion_payload(
+    model_name: str,
+    text: str,
+    created: int,
+    finish_reason: str = "stop",
+) -> Dict[str, Any]:
+    return {
+        "id": f"cmpl-{uuid4().hex}",
+        "object": "text_completion",
+        "created": created,
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "text": text,
+                "logprobs": None,
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+
+
+def _normalize_prompt(prompt: Union[str, List[str]]) -> str:
+    if isinstance(prompt, list):
+        return "\n".join(prompt)
+    return prompt
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if "text" in content:
+            return str(content["text"])
+        if "content" in content:
+            return str(content["content"])
+        return json.dumps(content, ensure_ascii=True)
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if part is None:
+                continue
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                if "text" in part:
+                    parts.append(str(part["text"]))
+                elif "content" in part:
+                    parts.append(str(part["content"]))
+                elif part.get("type") in ("text", "input_text", "output_text") and "text" in part:
+                    parts.append(str(part["text"]))
+                else:
+                    parts.append(json.dumps(part, ensure_ascii=True))
+            else:
+                parts.append(str(part))
+        return "".join(parts)
+    return str(content)
+
+
+def _normalize_responses_input(value: Any) -> List[ChatMessage]:
+    if value is None:
+        return [ChatMessage(role="user", content="")]
+    if isinstance(value, str):
+        return [ChatMessage(role="user", content=value)]
+    if isinstance(value, dict):
+        if "role" in value and "content" in value:
+            return [
+                ChatMessage(
+                    role=str(value.get("role", "user")),
+                    content=_extract_text_from_content(value.get("content")),
+                )
+            ]
+        return [ChatMessage(role="user", content=_extract_text_from_content(value))]
+    if isinstance(value, list):
+        messages: List[ChatMessage] = []
+        for item in value:
+            if isinstance(item, dict) and "role" in item:
+                messages.append(
+                    ChatMessage(
+                        role=str(item.get("role", "user")),
+                        content=_extract_text_from_content(item.get("content")),
+                    )
+                )
+            else:
+                messages.append(ChatMessage(role="user", content=_extract_text_from_content(item)))
+        return messages or [ChatMessage(role="user", content="")]
+    return [ChatMessage(role="user", content=_extract_text_from_content(value))]
+
+
+@app.get("/api/version")
+async def api_version():
+    return {"version": "0.1.0"}
+
+
+@app.get("/api/tags")
+async def api_tags():
+    model_name = DEFAULT_MODEL
+    info = ModelInfo(
+        name=model_name,
+        modified_at=_now_iso(),
+        size=0,
+        digest="local",
+        details={
+            "format": "mlx",
+            "family": "glm",
+            "parameter_size": "unknown",
+            "quantization_level": "4bit",
+        },
+    )
+    return {"models": [info.model_dump()]}
+
+
+@app.get("/v1/models")
+async def openai_models():
+    model_name = DEFAULT_MODEL
+    created = _now_unix()
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model_name,
+                "object": "model",
+                "created": created,
+                "owned_by": "local",
+            }
+        ],
+    }
+
+
+@app.post("/api/generate")
+async def api_generate(request: GenerateRequest):
+    model_name = _get_model_name(request.model)
+    params = _resolve_params(
+        request.max_tokens, request.temperature, request.top_p, request.options
+    )
+    start = time.perf_counter_ns()
+    text = _generate_text(request.prompt, model_name, params)
+    text = _apply_stop_sequences(text, request.stop)
+    duration = time.perf_counter_ns() - start
+
+    if not request.stream:
+        payload = _generate_response_payload(
+            model_name=model_name,
+            chunk=text,
+            done=True,
+            total_duration_ns=duration,
+            done_reason="stop",
+        )
+        return JSONResponse(payload)
+
+    def stream() -> Iterable[bytes]:
+        for chunk in _split_stream_chunks(text):
+            payload = _generate_response_payload(
+                model_name=model_name, chunk=chunk, done=False
+            )
+            yield (json.dumps(payload) + "\n").encode("utf-8")
+        payload = _generate_response_payload(
+            model_name=model_name,
+            chunk="",
+            done=True,
+            total_duration_ns=duration,
+            done_reason="stop",
+        )
+        yield (json.dumps(payload) + "\n").encode("utf-8")
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/api/chat")
+async def api_chat(request: ChatRequest):
+    model_name = _get_model_name(request.model)
+    params = _resolve_params(
+        request.max_tokens, request.temperature, request.top_p, request.options
+    )
+    _, tokenizer = _load_model(model_name)
+    prompt = _build_chat_prompt(tokenizer, request.messages)
+
+    start = time.perf_counter_ns()
+    text = _generate_text(prompt, model_name, params)
+    text = _apply_stop_sequences(text, request.stop)
+    duration = time.perf_counter_ns() - start
+
+    if not request.stream:
+        payload = _generate_chat_payload(
+            model_name=model_name,
+            chunk=text,
+            done=True,
+            total_duration_ns=duration,
+            done_reason="stop",
+        )
+        return JSONResponse(payload)
+
+    def stream() -> Iterable[bytes]:
+        for chunk in _split_stream_chunks(text):
+            payload = _generate_chat_payload(model_name=model_name, chunk=chunk, done=False)
+            yield (json.dumps(payload) + "\n").encode("utf-8")
+        payload = _generate_chat_payload(
+            model_name=model_name,
+            chunk="",
+            done=True,
+            total_duration_ns=duration,
+            done_reason="stop",
+        )
+        yield (json.dumps(payload) + "\n").encode("utf-8")
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/v1/completions")
+async def openai_completions(request: OpenAICompletionRequest):
+    model_name = _get_model_name(request.model)
+    params = _resolve_params(
+        request.max_tokens, request.temperature, request.top_p, None
+    )
+    stop = _normalize_stop_sequences(request.stop)
+    prompt = _normalize_prompt(request.prompt)
+
+    text = _generate_text(prompt, model_name, params)
+    text = _apply_stop_sequences(text, stop)
+
+    if not request.stream:
+        payload = _openai_completion_payload(
+            model_name=model_name,
+            text=text,
+            created=_now_unix(),
+        )
+        return JSONResponse(payload)
+
+    def stream() -> Iterable[bytes]:
+        completion_id = f"cmpl-{uuid4().hex}"
+        created = _now_unix()
+        for chunk in _split_stream_chunks(text):
+            payload = {
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": chunk,
+                        "logprobs": None,
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            yield f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+        final_payload = {
+            "id": completion_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
+            "choices": [
+                {"index": 0, "text": "", "logprobs": None, "finish_reason": "stop"}
+            ],
+        }
+        yield f"data: {json.dumps(final_payload)}\n\n".encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+def _openai_response_payload(model_name: str, text: str, created: int) -> Dict[str, Any]:
+    response_id = f"resp_{uuid4().hex}"
+    output = [
+        {
+            "id": f"msg_{uuid4().hex}",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        }
+    ]
+    return {
+        "id": response_id,
+        "object": "response",
+        "created": created,
+        "model": model_name,
+        "output": output,
+    }
+
+
+@app.post("/v1/responses")
+@app.post("/responses")
+async def openai_responses(request: OpenAIResponsesRequest):
+    model_name = _get_model_name(request.model)
+    params = _resolve_params(
+        request.max_output_tokens, request.temperature, request.top_p, None
+    )
+    messages = _normalize_responses_input(request.input)
+    _, tokenizer = _load_model(model_name)
+    prompt = _build_chat_prompt(tokenizer, messages)
+
+    text = _generate_text(prompt, model_name, params)
+    created = _now_unix()
+
+    if not request.stream:
+        payload = _openai_response_payload(model_name=model_name, text=text, created=created)
+        return JSONResponse(payload)
+
+    def stream() -> Iterable[bytes]:
+        response_id = f"resp_{uuid4().hex}"
+        message_id = f"msg_{uuid4().hex}"
+        created_at = _now_unix()
+        created_event = {
+            "type": "response.created",
+            "response": {
+                "id": response_id,
+                "object": "response",
+                "created": created_at,
+                "model": model_name,
+                "output": [],
+            },
+        }
+        yield f"data: {json.dumps(created_event)}\n\n".encode("utf-8")
+
+        for chunk in _split_stream_chunks(text):
+            delta_event = {
+                "type": "response.output_text.delta",
+                "response_id": response_id,
+                "delta": chunk,
+            }
+            yield f"data: {json.dumps(delta_event)}\n\n".encode("utf-8")
+
+        done_event = {
+            "type": "response.output_text.done",
+            "response_id": response_id,
+        }
+        yield f"data: {json.dumps(done_event)}\n\n".encode("utf-8")
+
+        completed_event = {
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "object": "response",
+                "created": created_at,
+                "model": model_name,
+                "output": [
+                    {
+                        "id": message_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                ],
+            },
+        }
+        yield f"data: {json.dumps(completed_event)}\n\n".encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(request: OpenAIChatRequest):
+    model_name = _get_model_name(request.model)
+    max_tokens = _first_present(request.max_tokens, request.max_completion_tokens)
+    params = _resolve_params(max_tokens, request.temperature, request.top_p, None)
+    stop = _normalize_stop_sequences(request.stop)
+
+    messages = [
+        ChatMessage(role=msg.role, content=_extract_text_from_content(msg.content))
+        for msg in request.messages
+    ]
+    _, tokenizer = _load_model(model_name)
+    prompt = _build_chat_prompt(tokenizer, messages)
+
+    text = _generate_text(prompt, model_name, params)
+    text = _apply_stop_sequences(text, stop)
+
+    if not request.stream:
+        payload = _openai_chat_completion_payload(
+            model_name=model_name,
+            content=text,
+            created=_now_unix(),
+        )
+        return JSONResponse(payload)
+
+    def stream() -> Iterable[bytes]:
+        completion_id = f"chatcmpl-{uuid4().hex}"
+        created = _now_unix()
+        role_payload = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+        }
+        yield f"data: {json.dumps(role_payload)}\n\n".encode("utf-8")
+
+        for chunk in _split_stream_chunks(text):
+            payload = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}],
+            }
+            yield f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+        include_usage = bool(
+            request.stream_options
+            and request.stream_options.get("include_usage")
+        )
+        final_payload = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        if include_usage:
+            final_payload["usage"] = {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            }
+        yield f"data: {json.dumps(final_payload)}\n\n".encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
