@@ -158,6 +158,23 @@ def _strip_prompt_output(output: str, prompt: str, mode: str) -> str:
     return output
 
 
+def _split_thinking(text: str) -> Tuple[str, str]:
+    if not text:
+        return "", ""
+    if "<think>" in text and "</think>" in text:
+        before, remainder = text.split("<think>", 1)
+        thinking, after = remainder.split("</think>", 1)
+        combined_thinking = (before + thinking).strip()
+        return combined_thinking, after.lstrip()
+    if "</think>" in text:
+        thinking, after = text.split("</think>", 1)
+        return thinking.strip(), after.lstrip()
+    if "<think>" in text:
+        before, remainder = text.split("<think>", 1)
+        return remainder.strip(), before.strip()
+    return "", text
+
+
 def _truncate_bytes(value: bytes, limit: int) -> str:
     if limit <= 0:
         return ""
@@ -429,7 +446,7 @@ def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
     def parse_args(raw: str) -> Dict[str, Any]:
         args: Dict[str, Any] = {}
         for key, value in re.findall(
-            r"<arg_key>(.*?)</arg_key><arg_value>(.*?)</arg_value>", raw, re.DOTALL
+            r"<arg_key>(.*?)</arg_key>\\s*<arg_value>(.*?)</arg_value>", raw, re.DOTALL
         ):
             cleaned = value.strip()
             try:
@@ -453,6 +470,12 @@ def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
         return ""
 
     cleaned = re.sub(r"<tool_call>(.*?)</tool_call>", repl, text, flags=re.DOTALL)
+    if "<tool_call>" in cleaned:
+        head, tail = cleaned.split("<tool_call>", 1)
+        repl_match = re.match(r"(.*)", tail, flags=re.DOTALL)
+        if repl_match:
+            repl(repl_match)
+        cleaned = head
     return cleaned.strip(), tool_calls
 
 
@@ -789,11 +812,22 @@ async def openai_responses(request: OpenAIResponsesRequest):
 
     output = _generate_text(prompt, model_name, params)
     text = _strip_prompt_output(output, prompt, "assistant")
-    text, _ = _parse_tool_calls(text)
+    thinking_text, content_text = _split_thinking(text)
+    content_text, tool_calls = _parse_tool_calls(content_text)
     created = _now_unix()
 
     if not request.stream:
-        payload = _openai_response_payload(model_name=model_name, text=text, created=created)
+        payload = _openai_response_payload(model_name=model_name, text=content_text, created=created)
+        if tool_calls:
+            payload["output"].append(
+                {
+                    "id": f"fc_{uuid4().hex}",
+                    "type": "function_call",
+                    "name": tool_calls[0]["function"]["name"],
+                    "call_id": tool_calls[0]["id"],
+                    "arguments": tool_calls[0]["function"]["arguments"],
+                }
+            )
         return JSONResponse(payload)
 
     def stream() -> Iterable[bytes]:
@@ -812,7 +846,29 @@ async def openai_responses(request: OpenAIResponsesRequest):
         }
         yield f"data: {json.dumps(created_event)}\n\n".encode("utf-8")
 
-        for chunk in _split_stream_chunks(text):
+        if thinking_text:
+            reasoning_item = {
+                "type": "response.output_item.added",
+                "response_id": response_id,
+                "item": {"id": f"rs_{uuid4().hex}", "type": "reasoning", "summary": []},
+            }
+            yield f"data: {json.dumps(reasoning_item)}\n\n".encode("utf-8")
+            for chunk in _split_stream_chunks(thinking_text):
+                delta_event = {
+                    "type": "response.reasoning_summary_part.added",
+                    "response_id": response_id,
+                    "part": {"type": "summary_text", "text": chunk},
+                }
+                yield f"data: {json.dumps(delta_event)}\n\n".encode("utf-8")
+
+        message_item = {
+            "type": "response.output_item.added",
+            "response_id": response_id,
+            "item": {"id": message_id, "type": "message", "role": "assistant", "content": []},
+        }
+        yield f"data: {json.dumps(message_item)}\n\n".encode("utf-8")
+
+        for chunk in _split_stream_chunks(content_text):
             delta_event = {
                 "type": "response.output_text.delta",
                 "response_id": response_id,
@@ -826,6 +882,20 @@ async def openai_responses(request: OpenAIResponsesRequest):
         }
         yield f"data: {json.dumps(done_event)}\n\n".encode("utf-8")
 
+        if tool_calls:
+            tool_item = {
+                "type": "response.output_item.added",
+                "response_id": response_id,
+                "item": {
+                    "id": f"fc_{uuid4().hex}",
+                    "type": "function_call",
+                    "name": tool_calls[0]["function"]["name"],
+                    "call_id": tool_calls[0]["id"],
+                    "arguments": tool_calls[0]["function"]["arguments"],
+                },
+            }
+            yield f"data: {json.dumps(tool_item)}\n\n".encode("utf-8")
+
         completed_event = {
             "type": "response.completed",
             "response": {
@@ -838,11 +908,21 @@ async def openai_responses(request: OpenAIResponsesRequest):
                         "id": message_id,
                         "type": "message",
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
+                        "content": [{"type": "output_text", "text": content_text}],
                     }
                 ],
             },
         }
+        if tool_calls:
+            completed_event["response"]["output"].append(
+                {
+                    "id": f"fc_{uuid4().hex}",
+                    "type": "function_call",
+                    "name": tool_calls[0]["function"]["name"],
+                    "call_id": tool_calls[0]["id"],
+                    "arguments": tool_calls[0]["function"]["arguments"],
+                }
+            )
         yield f"data: {json.dumps(completed_event)}\n\n".encode("utf-8")
         yield b"data: [DONE]\n\n"
 
@@ -865,19 +945,22 @@ async def openai_chat_completions(request: OpenAIChatRequest):
 
     output = _generate_text(prompt, model_name, params)
     text = _strip_prompt_output(output, prompt, "assistant")
-    text = _apply_stop_sequences(text, stop)
-    text, tool_calls = _parse_tool_calls(text)
+    thinking_text, content_text = _split_thinking(text)
+    content_text = _apply_stop_sequences(content_text, stop)
+    content_text, tool_calls = _parse_tool_calls(content_text)
 
     if not request.stream:
         payload = _openai_chat_completion_payload(
             model_name=model_name,
-            content=text,
+            content=content_text,
             created=_now_unix(),
         )
+        if thinking_text:
+            payload["choices"][0]["message"]["reasoning_content"] = thinking_text
         if tool_calls:
             payload["choices"][0]["finish_reason"] = "tool_calls"
             payload["choices"][0]["message"]["tool_calls"] = tool_calls
-            if not text:
+            if not content_text:
                 payload["choices"][0]["message"]["content"] = None
         return JSONResponse(payload)
 
@@ -893,7 +976,20 @@ async def openai_chat_completions(request: OpenAIChatRequest):
         }
         yield f"data: {json.dumps(role_payload)}\n\n".encode("utf-8")
 
-        for chunk in _split_stream_chunks(text):
+        if thinking_text:
+            for chunk in _split_stream_chunks(thinking_text):
+                payload = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [
+                        {"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": None}
+                    ],
+                }
+                yield f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+        for chunk in _split_stream_chunks(content_text):
             payload = {
                 "id": completion_id,
                 "object": "chat.completion.chunk",
