@@ -128,3 +128,13 @@ see 422 errors, use `openai-completions` as shown above.
 - `GLM_TEMPERATURE`: default temperature (default `0.7`)
 - `GLM_TOP_P`: default top-p (default `0.9`)
 - `GLM_REP_PENALTY`: default repetition penalty (default `1.0`)
+- `GLM_DEBUG_HTTP`: set to `1` to log request/response bodies (truncated).
+- `GLM_DEBUG_HTTP_MAX_BYTES`: max bytes to log per body (default `2000`).
+
+## Tool Calls & Thinking Tags
+
+When using `/v1/chat/completions` with `tools`, the model emits tool calls in the
+GLM XML format (`<tool_call>...</tool_call>`). The server parses these and
+returns OpenAI-style `tool_calls` in the response. The chat template also uses
+`<think>...</think>` tags; the server preserves them in the assistant content so
+agents can strip them if desired.

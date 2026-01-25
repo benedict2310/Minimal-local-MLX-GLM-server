@@ -1,12 +1,13 @@
 import json
+import logging
 import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -16,8 +17,13 @@ DEFAULT_MAX_TOKENS = int(os.getenv("GLM_MAX_TOKENS", "256"))
 DEFAULT_TEMPERATURE = float(os.getenv("GLM_TEMPERATURE", "0.7"))
 DEFAULT_TOP_P = float(os.getenv("GLM_TOP_P", "0.9"))
 DEFAULT_REP_PENALTY = float(os.getenv("GLM_REP_PENALTY", "1.0"))
+DEBUG_HTTP = os.getenv("GLM_DEBUG_HTTP", "0").lower() in {"1", "true", "yes"}
+DEBUG_HTTP_MAX_BYTES = int(os.getenv("GLM_DEBUG_HTTP_MAX_BYTES", "2000"))
 
 app = FastAPI(title="local-glm-ollama")
+logger = logging.getLogger("local-glm")
+if DEBUG_HTTP:
+    logging.basicConfig(level=logging.INFO)
 
 _model = None
 _tokenizer = None
@@ -141,6 +147,25 @@ def _now_unix() -> int:
     return int(time.time())
 
 
+def _strip_prompt_output(output: str, prompt: str, mode: str) -> str:
+    if mode == "assistant":
+        marker = "<|assistant|>"
+        idx = output.rfind(marker)
+        if idx != -1:
+            return output[idx + len(marker) :]
+    if output.startswith(prompt):
+        return output[len(prompt) :]
+    return output
+
+
+def _truncate_bytes(value: bytes, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    trimmed = value[:limit]
+    suffix = "…(truncated)" if len(value) > limit else ""
+    return f"{trimmed.decode('utf-8', errors='replace')}{suffix}"
+
+
 def _get_model_name(requested: Optional[str]) -> str:
     return requested or DEFAULT_MODEL
 
@@ -190,13 +215,24 @@ def _split_stream_chunks(text: str) -> Iterable[str]:
             yield chunk
 
 
-def _build_chat_prompt(tokenizer, messages: List[ChatMessage]) -> str:
+def _build_chat_prompt(
+    tokenizer,
+    messages: List[ChatMessage],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    enable_thinking: Optional[bool] = None,
+) -> str:
     payload = [message.model_dump() for message in messages]
     if hasattr(tokenizer, "apply_chat_template"):
         try:
-            return tokenizer.apply_chat_template(
-                payload, tokenize=False, add_generation_prompt=True
-            )
+            kwargs: Dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
+            if tools:
+                kwargs["tools"] = tools
+            if enable_thinking is not None:
+                kwargs["enable_thinking"] = enable_thinking
+            return tokenizer.apply_chat_template(payload, **kwargs)
         except Exception:
             pass
 
@@ -216,10 +252,7 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
     import inspect
 
     def run_with_kwargs(candidate_kwargs: Dict[str, Any]) -> str:
-        output = generate(model, tokenizer, prompt, **candidate_kwargs)
-        if output.startswith(prompt):
-            return output[len(prompt) :]
-        return output
+        return generate(model, tokenizer, prompt, **candidate_kwargs)
 
     # Newer mlx-lm versions use a sampler callable instead of temperature/top_p args.
     try:
@@ -237,7 +270,7 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
             if "max_tokens" not in step_params and "max_new_tokens" in step_params:
                 kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
             filtered = {key: value for key, value in kwargs.items() if key in step_params}
-            return run_with_kwargs(filtered)
+            output = run_with_kwargs(filtered)
         except TypeError:
             pass
 
@@ -252,12 +285,13 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
         kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
 
     try:
-        return run_with_kwargs(kwargs)
+        output = run_with_kwargs(kwargs)
     except TypeError:
         fallback = {"max_tokens": params["max_tokens"]}
         if "max_tokens" not in signature and "max_new_tokens" in signature:
             fallback["max_new_tokens"] = fallback.pop("max_tokens")
-        return run_with_kwargs(fallback)
+        output = run_with_kwargs(fallback)
+    return output
 
 
 def _resolve_params(
@@ -389,6 +423,100 @@ def _normalize_prompt(prompt: Union[str, List[str]]) -> str:
     return prompt
 
 
+def _parse_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    tool_calls: List[Dict[str, Any]] = []
+
+    def parse_args(raw: str) -> Dict[str, Any]:
+        args: Dict[str, Any] = {}
+        for key, value in re.findall(
+            r"<arg_key>(.*?)</arg_key><arg_value>(.*?)</arg_value>", raw, re.DOTALL
+        ):
+            cleaned = value.strip()
+            try:
+                parsed = json.loads(cleaned)
+            except Exception:
+                parsed = cleaned
+            args[key.strip()] = parsed
+        return args
+
+    def repl(match: re.Match) -> str:
+        inner = match.group(1)
+        name = inner.split("<arg_key>", 1)[0].strip()
+        args = parse_args(inner)
+        tool_calls.append(
+            {
+                "id": f"call_{uuid4().hex}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        )
+        return ""
+
+    cleaned = re.sub(r"<tool_call>(.*?)</tool_call>", repl, text, flags=re.DOTALL)
+    return cleaned.strip(), tool_calls
+
+
+@app.middleware("http")
+async def debug_http_middleware(request: Request, call_next):
+    if not DEBUG_HTTP:
+        return await call_next(request)
+
+    request_body = await request.body()
+    request._body = request_body
+    logger.info(
+        "HTTP request %s %s content-type=%s len=%d body=%s",
+        request.method,
+        request.url.path,
+        request.headers.get("content-type"),
+        len(request_body),
+        _truncate_bytes(request_body, DEBUG_HTTP_MAX_BYTES),
+    )
+
+    response = await call_next(request)
+    original_iterator = getattr(response, "body_iterator", None)
+
+    async def body_stream():
+        collected = b""
+        total = 0
+        if original_iterator is None:
+            body = getattr(response, "body", b"") or b""
+            total = len(body)
+            collected = body[:DEBUG_HTTP_MAX_BYTES]
+            if body:
+                yield body
+        elif hasattr(original_iterator, "__aiter__"):
+            async for chunk in original_iterator:
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                total += len(chunk)
+                if len(collected) < DEBUG_HTTP_MAX_BYTES:
+                    remaining = DEBUG_HTTP_MAX_BYTES - len(collected)
+                    collected += chunk[:remaining]
+                yield chunk
+        else:
+            for chunk in original_iterator:
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                total += len(chunk)
+                if len(collected) < DEBUG_HTTP_MAX_BYTES:
+                    remaining = DEBUG_HTTP_MAX_BYTES - len(collected)
+                    collected += chunk[:remaining]
+                yield chunk
+
+        logger.info(
+            "HTTP response %s %s status=%s content-type=%s len=%d body=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            response.headers.get("content-type"),
+            total,
+            _truncate_bytes(collected, DEBUG_HTTP_MAX_BYTES),
+        )
+
+    response.body_iterator = body_stream()
+    return response
+
+
 def _extract_text_from_content(content: Any) -> str:
     if content is None:
         return ""
@@ -499,7 +627,8 @@ async def api_generate(request: GenerateRequest):
         request.max_tokens, request.temperature, request.top_p, request.options
     )
     start = time.perf_counter_ns()
-    text = _generate_text(request.prompt, model_name, params)
+    output = _generate_text(request.prompt, model_name, params)
+    text = _strip_prompt_output(output, request.prompt, "prompt")
     text = _apply_stop_sequences(text, request.stop)
     duration = time.perf_counter_ns() - start
 
@@ -541,7 +670,8 @@ async def api_chat(request: ChatRequest):
     prompt = _build_chat_prompt(tokenizer, request.messages)
 
     start = time.perf_counter_ns()
-    text = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params)
+    text = _strip_prompt_output(output, prompt, "assistant")
     text = _apply_stop_sequences(text, request.stop)
     duration = time.perf_counter_ns() - start
 
@@ -580,7 +710,8 @@ async def openai_completions(request: OpenAICompletionRequest):
     stop = _normalize_stop_sequences(request.stop)
     prompt = _normalize_prompt(request.prompt)
 
-    text = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params)
+    text = _strip_prompt_output(output, prompt, "prompt")
     text = _apply_stop_sequences(text, stop)
 
     if not request.stream:
@@ -654,9 +785,11 @@ async def openai_responses(request: OpenAIResponsesRequest):
     )
     messages = _normalize_responses_input(request.input)
     _, tokenizer = _load_model(model_name)
-    prompt = _build_chat_prompt(tokenizer, messages)
+    prompt = _build_chat_prompt(tokenizer, messages, tools=request.tools)
 
-    text = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params)
+    text = _strip_prompt_output(output, prompt, "assistant")
+    text, _ = _parse_tool_calls(text)
     created = _now_unix()
 
     if not request.stream:
@@ -728,10 +861,12 @@ async def openai_chat_completions(request: OpenAIChatRequest):
         for msg in request.messages
     ]
     _, tokenizer = _load_model(model_name)
-    prompt = _build_chat_prompt(tokenizer, messages)
+    prompt = _build_chat_prompt(tokenizer, messages, tools=request.tools)
 
-    text = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params)
+    text = _strip_prompt_output(output, prompt, "assistant")
     text = _apply_stop_sequences(text, stop)
+    text, tool_calls = _parse_tool_calls(text)
 
     if not request.stream:
         payload = _openai_chat_completion_payload(
@@ -739,6 +874,11 @@ async def openai_chat_completions(request: OpenAIChatRequest):
             content=text,
             created=_now_unix(),
         )
+        if tool_calls:
+            payload["choices"][0]["finish_reason"] = "tool_calls"
+            payload["choices"][0]["message"]["tool_calls"] = tool_calls
+            if not text:
+                payload["choices"][0]["message"]["content"] = None
         return JSONResponse(payload)
 
     def stream() -> Iterable[bytes]:
@@ -764,15 +904,18 @@ async def openai_chat_completions(request: OpenAIChatRequest):
             yield f"data: {json.dumps(payload)}\n\n".encode("utf-8")
 
         include_usage = bool(
-            request.stream_options
-            and request.stream_options.get("include_usage")
+            request.stream_options and request.stream_options.get("include_usage")
         )
+        finish_reason = "tool_calls" if tool_calls else "stop"
+        final_delta: Dict[str, Any] = {}
+        if tool_calls:
+            final_delta["tool_calls"] = tool_calls
         final_payload = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model_name,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason}],
         }
         if include_usage:
             final_payload["usage"] = {
