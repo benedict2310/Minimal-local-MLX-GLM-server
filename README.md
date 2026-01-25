@@ -50,6 +50,36 @@ python server.py --model mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit --prelo
 
 Downloads resume by default; use `--no-resume` to force a fresh download.
 
+## Register with pi
+
+Add a provider entry in `~/.pi/agent/models.json` (OpenAI completions API):
+
+```json
+{
+  "providers": {
+    "local-server": {
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "apiKey": "local",
+      "api": "openai-completions",
+      "models": [
+        {
+          "id": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+          "name": "Qwen3 Coder 30B (Local)",
+          "reasoning": false,
+          "input": ["text"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 32000,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}
+```
+
+Restart pi after updating the file. If you want to use a different model, swap
+the `id` and `name` fields.
+
 ## API examples
 
 Generate:
