@@ -189,6 +189,34 @@ see 422 errors, use `openai-completions` as shown above.
 - `GLM_DEBUG_HTTP`: set to `1` to log request/response bodies (truncated).
 - `GLM_DEBUG_HTTP_MAX_BYTES`: max bytes to log per body (default `2000`).
 
+## Benchmarks (MLX vs Ollama)
+
+Clean run (no servers running at start), single warmup request, then 3 prompts.
+Endpoint: `/api/chat`, `stream=false`, `temperature=0`, `top_p=1`, `max_tokens=128`.
+
+```text
+Prompts:
+1) Write a concise 120-150 word summary of how transformer attention works.
+2) Provide 5 bullet points about MLX acceleration on Apple Silicon.
+3) Explain in 3-4 sentences the tradeoffs of 4-bit quantization.
+
+MLX (local server):
+- Prompt 1: 2.33s, 54.9 tok/s
+- Prompt 2: 2.03s, 63.0 tok/s
+- Prompt 3: 2.01s, 63.8 tok/s
+- Mean: 2.12s, 60.6 tok/s
+
+Ollama (glm-4.7-flash:latest):
+- Prompt 1: 2.74s, 46.4 tok/s
+- Prompt 2: 2.45s, 51.8 tok/s
+- Prompt 3: 2.48s, 51.2 tok/s
+- Mean: 2.56s, 49.8 tok/s
+```
+
+Notes:
+- MLX is faster after switching generation to `stream_generate` + list/join.
+- If both MLX and Ollama run at once, MLX can slow down due to memory pressure.
+
 ## Tool Calls & Thinking Tags
 
 When using `/v1/chat/completions` with `tools`, the model emits tool calls in the
