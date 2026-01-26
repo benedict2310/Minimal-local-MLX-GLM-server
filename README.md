@@ -44,6 +44,12 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   uvicorn server:app --host 127.0.0.1 --port "$PORT"
 ```
 
+You can also launch from a config YAML (flat key/value pairs) via:
+
+```bash
+python scripts/run_config.py configs/baseline.yaml
+```
+
 The first request will download the model into your Hugging Face cache. If you want
 to pre-download it:
 
