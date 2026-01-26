@@ -197,6 +197,7 @@ see 422 errors, use `openai-completions` as shown above.
 - `GLM_KV_GROUP_SIZE`: KV cache group size when quantizing (default `64`)
 - `GLM_KV_START`: start quantizing KV cache at this step (default `0`)
 - `GLM_MAX_KV_SIZE`: cap KV cache size (unset by default)
+- `GLM_PROMPT_CACHE_SIZE`: number of prompt cache entries to keep (default `0`, disabled)
 - `GLM_DEBUG_HTTP`: set to `1` to log request/response bodies (truncated).
 - `GLM_DEBUG_HTTP_MAX_BYTES`: max bytes to log per body (default `2000`).
 

@@ -1,10 +1,14 @@
 import argparse
+import copy
 import json
 import logging
 import os
 import re
 import time
+import threading
+from collections import deque
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from uuid import uuid4
 
@@ -50,6 +54,7 @@ DEFAULT_KV_BITS = _optional_int(os.getenv("GLM_KV_BITS"))
 DEFAULT_KV_GROUP_SIZE = int(os.getenv("GLM_KV_GROUP_SIZE", "64"))
 DEFAULT_KV_START = int(os.getenv("GLM_KV_START", "0"))
 DEFAULT_MAX_KV_SIZE = _optional_int(os.getenv("GLM_MAX_KV_SIZE"))
+DEFAULT_PROMPT_CACHE_SIZE = int(os.getenv("GLM_PROMPT_CACHE_SIZE", "0"))
 DEBUG_HTTP = os.getenv("GLM_DEBUG_HTTP", "0").lower() in {"1", "true", "yes"}
 DEBUG_HTTP_MAX_BYTES = int(os.getenv("GLM_DEBUG_HTTP_MAX_BYTES", "2000"))
 
@@ -61,6 +66,8 @@ if DEBUG_HTTP:
 _model = None
 _tokenizer = None
 _model_name = None
+_prompt_cache = None
+_prompt_cache_lock = threading.Lock()
 
 
 class GenerateRequest(BaseModel):
@@ -208,6 +215,154 @@ def _split_thinking(text: str) -> Tuple[str, str]:
     return "", text
 
 
+def _can_trim_prompt_cache(cache: List[Any]) -> bool:
+    return all(getattr(c, "is_trimmable", lambda: False)() for c in cache)
+
+
+def _trim_prompt_cache(cache: List[Any], num_tokens: int) -> int:
+    if not _can_trim_prompt_cache(cache) or len(cache) == 0:
+        return 0
+    return [c.trim(num_tokens) for c in cache][0]
+
+
+class LRUPromptCache:
+    @dataclass
+    class CacheEntry:
+        prompt_cache: List[Any]
+        count: int
+
+    @dataclass
+    class SearchResult:
+        model: str
+        exact: Optional[List[int]]
+        shorter: Optional[List[int]]
+        longer: Optional[List[int]]
+        common_prefix: int
+
+    def __init__(self, max_size: int = 10):
+        self.max_size = max_size
+        self._cache: Dict[str, Dict[int, Any]] = {}
+        self._lru: deque[Tuple[str, List[int]]] = deque()
+
+    def _search(self, model: str, tokens: List[int]) -> "LRUPromptCache.SearchResult":
+        if model not in self._cache:
+            return self.SearchResult(model, None, None, None, 0)
+
+        current = self._cache[model]
+        last_cache_index = -1
+        index = 0
+
+        while index < len(tokens) and tokens[index] in current:
+            current = current[tokens[index]]
+            if "cache" in current:
+                last_cache_index = index
+            index += 1
+
+        if last_cache_index == len(tokens) - 1:
+            return self.SearchResult(model, tokens, None, None, 0)
+
+        shorter = None
+        if last_cache_index > 0:
+            shorter = tokens[: last_cache_index + 1]
+
+        longer = None
+        common_prefix = index
+        if index > 0 and last_cache_index <= 0:
+            best = None
+            stack = [(current, [])]
+            while stack:
+                current, extra = stack.pop()
+                if "cache" in current:
+                    if best is None or len(extra) < len(best):
+                        best = extra
+                else:
+                    for tok in current:
+                        stack.append((current[tok], extra + [tok]))
+            if best is not None:
+                longer = tokens[:index] + best
+
+        return self.SearchResult(model, None, shorter, longer, common_prefix)
+
+    def _get(self, model: str, tokens: List[int]) -> "LRUPromptCache.CacheEntry":
+        current = self._cache[model]
+        for tok in tokens:
+            current = current[tok]
+        return current["cache"]
+
+    def _delete(self, model: str, tokens: List[int]) -> None:
+        path = [self._cache[model]]
+        for tok in tokens:
+            path.append(path[-1][tok])
+        del path[-1]["cache"]
+        for i in reversed(range(len(tokens))):
+            d_prev, d, t = path[i], path[i + 1], tokens[i]
+            if len(d) > 0:
+                break
+            del d_prev[t]
+
+    def _extract(self, model: str, tokens: List[int]) -> "LRUPromptCache.CacheEntry":
+        cache_entry = self._get(model, tokens)
+        if cache_entry.count == 1:
+            self._delete(model, tokens)
+            self._lru.remove((model, tokens))
+            return cache_entry
+
+        cache_entry.count -= 1
+        return self.CacheEntry(copy.deepcopy(cache_entry.prompt_cache), 1)
+
+    def fetch_nearest_cache(self, model: str, tokens: List[int]) -> Tuple[Optional[List[Any]], List[int]]:
+        result = self._search(model, tokens)
+        if result.exact is not None:
+            cache_entry = self._extract(result.model, result.exact)
+            return cache_entry.prompt_cache, []
+
+        if result.shorter is not None:
+            cache_entry = self._extract(result.model, result.shorter)
+            prefix_len = len(result.shorter)
+            return cache_entry.prompt_cache, tokens[prefix_len:]
+
+        if result.longer is not None:
+            cache_entry = self._get(result.model, result.longer)
+            if _can_trim_prompt_cache(cache_entry.prompt_cache):
+                cache_entry = self.CacheEntry(copy.deepcopy(cache_entry.prompt_cache), 1)
+                prefix = min(len(tokens) - 1, result.common_prefix)
+                num_to_trim = len(result.longer) - prefix
+                _trim_prompt_cache(cache_entry.prompt_cache, num_to_trim)
+                return cache_entry.prompt_cache, tokens[prefix:]
+
+        return None, tokens
+
+    def insert_cache(self, model: str, tokens: List[int], prompt_cache: List[Any]) -> None:
+        if model not in self._cache:
+            self._cache[model] = {}
+        current = self._cache[model]
+        for tok in tokens:
+            if tok not in current:
+                current[tok] = {}
+            current = current[tok]
+
+        if "cache" in current:
+            current["cache"].count += 1
+            self._lru.remove((model, tokens))
+        else:
+            current["cache"] = self.CacheEntry(prompt_cache, 1)
+
+        self._lru.append((model, tokens))
+        if len(self._lru) > self.max_size:
+            model, tokens = self._lru.popleft()
+            self._delete(model, tokens)
+
+
+def _get_prompt_cache() -> Optional[LRUPromptCache]:
+    global _prompt_cache
+    if DEFAULT_PROMPT_CACHE_SIZE <= 0:
+        return None
+    with _prompt_cache_lock:
+        if _prompt_cache is None:
+            _prompt_cache = LRUPromptCache(max_size=DEFAULT_PROMPT_CACHE_SIZE)
+        return _prompt_cache
+
+
 def _preload_model(model_name: str, resume: bool) -> None:
     try:
         from huggingface_hub import snapshot_download
@@ -316,11 +471,48 @@ def _build_chat_prompt(
     return "\n".join(prompt_lines)
 
 
-def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
+def _encode_prompt_tokens(tokenizer, prompt: str) -> List[int]:
+    add_special_tokens = tokenizer.bos_token is None or not prompt.startswith(
+        tokenizer.bos_token
+    )
+    return tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+
+
+def _encode_chat_tokens(
+    tokenizer,
+    messages: List[ChatMessage],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    enable_thinking: Optional[bool] = None,
+) -> List[int]:
+    payload = [message.model_dump() for message in messages]
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            kwargs: Dict[str, Any] = {
+                "tokenize": True,
+                "add_generation_prompt": True,
+            }
+            if tools:
+                kwargs["tools"] = tools
+            if enable_thinking is not None:
+                kwargs["enable_thinking"] = enable_thinking
+            return tokenizer.apply_chat_template(payload, **kwargs)
+        except Exception:
+            pass
+    prompt = _build_chat_prompt(tokenizer, messages, tools=tools, enable_thinking=enable_thinking)
+    return _encode_prompt_tokens(tokenizer, prompt)
+
+
+def _generate_text(
+    prompt: str,
+    model_name: str,
+    params: Dict[str, Any],
+    prompt_tokens: Optional[List[int]] = None,
+) -> str:
     model, tokenizer = _load_model(model_name)
 
     from mlx_lm.generate import stream_generate
     from mlx_lm.sample_utils import make_logits_processors, make_sampler
+    from mlx_lm.models.cache import make_prompt_cache
 
     sampler = make_sampler(temp=params["temperature"], top_p=params["top_p"])
     logits_processors = None
@@ -329,11 +521,34 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
             repetition_penalty=params["repetition_penalty"]
         )
 
+    cache_manager = _get_prompt_cache()
+    cache = None
+    cache_key = None
+    rest_tokens: Union[str, List[int]] = prompt
+    if cache_manager is not None:
+        if prompt_tokens is None:
+            prompt_tokens = _encode_prompt_tokens(tokenizer, prompt)
+        prompt_tokens = list(prompt_tokens)
+        with _prompt_cache_lock:
+            cache, rest_tokens = cache_manager.fetch_nearest_cache(
+                model_name, prompt_tokens
+            )
+        cache_key = prompt_tokens[:]
+        if cache is None:
+            cache = make_prompt_cache(model, max_kv_size=params["max_kv_size"])
+        if isinstance(rest_tokens, list) and not rest_tokens:
+            if _can_trim_prompt_cache(cache):
+                _trim_prompt_cache(cache, 1)
+                rest_tokens = prompt_tokens[-1:]
+            else:
+                cache = make_prompt_cache(model, max_kv_size=params["max_kv_size"])
+                rest_tokens = prompt_tokens
+
     chunks: List[str] = []
     for response in stream_generate(
         model,
         tokenizer,
-        prompt,
+        rest_tokens,
         max_tokens=params["max_tokens"],
         sampler=sampler,
         logits_processors=logits_processors,
@@ -342,8 +557,14 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
         kv_group_size=params["kv_group_size"],
         quantized_kv_start=params["quantized_kv_start"],
         max_kv_size=params["max_kv_size"],
+        prompt_cache=cache,
     ):
         chunks.append(response.text)
+        if cache_key is not None:
+            cache_key.append(response.token)
+    if cache_key is not None and cache_manager is not None:
+        with _prompt_cache_lock:
+            cache_manager.insert_cache(model_name, cache_key, cache)
     return "".join(chunks)
 
 
@@ -785,9 +1006,10 @@ async def api_chat(request: ChatRequest):
     )
     _, tokenizer = _load_model(model_name)
     prompt = _build_chat_prompt(tokenizer, request.messages)
+    prompt_tokens = _encode_chat_tokens(tokenizer, request.messages)
 
     start = time.perf_counter_ns()
-    output = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params, prompt_tokens=prompt_tokens)
     text = _strip_prompt_output(output, prompt, "assistant")
     text = _apply_stop_sequences(text, request.stop)
     duration = time.perf_counter_ns() - start
@@ -903,8 +1125,9 @@ async def openai_responses(request: OpenAIResponsesRequest):
     messages = _normalize_responses_input(request.input)
     _, tokenizer = _load_model(model_name)
     prompt = _build_chat_prompt(tokenizer, messages, tools=request.tools)
+    prompt_tokens = _encode_chat_tokens(tokenizer, messages, tools=request.tools)
 
-    output = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params, prompt_tokens=prompt_tokens)
     text = _strip_prompt_output(output, prompt, "assistant")
     thinking_text, content_text = _split_thinking(text)
     content_text, tool_calls = _parse_tool_calls(content_text)
@@ -1036,8 +1259,9 @@ async def openai_chat_completions(request: OpenAIChatRequest):
     ]
     _, tokenizer = _load_model(model_name)
     prompt = _build_chat_prompt(tokenizer, messages, tools=request.tools)
+    prompt_tokens = _encode_chat_tokens(tokenizer, messages, tools=request.tools)
 
-    output = _generate_text(prompt, model_name, params)
+    output = _generate_text(prompt, model_name, params, prompt_tokens=prompt_tokens)
     text = _strip_prompt_output(output, prompt, "assistant")
     thinking_text, content_text = _split_thinking(text)
     content_text = _apply_stop_sequences(content_text, stop)
