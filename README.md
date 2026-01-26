@@ -186,6 +186,11 @@ see 422 errors, use `openai-completions` as shown above.
 - `GLM_TEMPERATURE`: default temperature (default `0.7`)
 - `GLM_TOP_P`: default top-p (default `0.9`)
 - `GLM_REP_PENALTY`: default repetition penalty (default `1.0`)
+- `GLM_PREFILL_STEP_SIZE`: chunk size for prompt prefill (default `2048`)
+- `GLM_KV_BITS`: enable KV cache quantization (unset by default)
+- `GLM_KV_GROUP_SIZE`: KV cache group size when quantizing (default `64`)
+- `GLM_KV_START`: start quantizing KV cache at this step (default `0`)
+- `GLM_MAX_KV_SIZE`: cap KV cache size (unset by default)
 - `GLM_DEBUG_HTTP`: set to `1` to log request/response bodies (truncated).
 - `GLM_DEBUG_HTTP_MAX_BYTES`: max bytes to log per body (default `2000`).
 

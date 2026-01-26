@@ -13,6 +13,28 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 
+def _optional_int(value: Optional[Union[str, int, float]]) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        if not value.strip():
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 DEFAULT_MODEL_ID = os.getenv("GLM_MODEL_ID", "mlx-community/GLM-4.7-Flash-4bit")
 DEFAULT_MODEL_PATH = os.getenv("GLM_MODEL", DEFAULT_MODEL_ID)
 MODEL_ALIASES = {DEFAULT_MODEL_ID}
@@ -23,6 +45,11 @@ DEFAULT_MAX_TOKENS = int(os.getenv("GLM_MAX_TOKENS", "256"))
 DEFAULT_TEMPERATURE = float(os.getenv("GLM_TEMPERATURE", "0.7"))
 DEFAULT_TOP_P = float(os.getenv("GLM_TOP_P", "0.9"))
 DEFAULT_REP_PENALTY = float(os.getenv("GLM_REP_PENALTY", "1.0"))
+DEFAULT_PREFILL_STEP_SIZE = int(os.getenv("GLM_PREFILL_STEP_SIZE", "2048"))
+DEFAULT_KV_BITS = _optional_int(os.getenv("GLM_KV_BITS"))
+DEFAULT_KV_GROUP_SIZE = int(os.getenv("GLM_KV_GROUP_SIZE", "64"))
+DEFAULT_KV_START = int(os.getenv("GLM_KV_START", "0"))
+DEFAULT_MAX_KV_SIZE = _optional_int(os.getenv("GLM_MAX_KV_SIZE"))
 DEBUG_HTTP = os.getenv("GLM_DEBUG_HTTP", "0").lower() in {"1", "true", "yes"}
 DEBUG_HTTP_MAX_BYTES = int(os.getenv("GLM_DEBUG_HTTP_MAX_BYTES", "2000"))
 
@@ -310,6 +337,11 @@ def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
         max_tokens=params["max_tokens"],
         sampler=sampler,
         logits_processors=logits_processors,
+        prefill_step_size=params["prefill_step_size"],
+        kv_bits=params["kv_bits"],
+        kv_group_size=params["kv_group_size"],
+        quantized_kv_start=params["quantized_kv_start"],
+        max_kv_size=params["max_kv_size"],
     ):
         chunks.append(response.text)
     return "".join(chunks)
@@ -342,6 +374,36 @@ def _resolve_params(
                 opts.get("repetition_penalty"),
                 opts.get("repeat_penalty"),
                 default=DEFAULT_REP_PENALTY,
+            )
+        ),
+        "prefill_step_size": int(
+            _first_present(
+                opts.get("prefill_step_size"),
+                default=DEFAULT_PREFILL_STEP_SIZE,
+            )
+        ),
+        "kv_bits": _optional_int(
+            _first_present(
+                opts.get("kv_bits"),
+                default=DEFAULT_KV_BITS,
+            )
+        ),
+        "kv_group_size": int(
+            _first_present(
+                opts.get("kv_group_size"),
+                default=DEFAULT_KV_GROUP_SIZE,
+            )
+        ),
+        "quantized_kv_start": int(
+            _first_present(
+                opts.get("quantized_kv_start"),
+                default=DEFAULT_KV_START,
+            )
+        ),
+        "max_kv_size": _optional_int(
+            _first_present(
+                opts.get("max_kv_size"),
+                default=DEFAULT_MAX_KV_SIZE,
             )
         ),
     }
