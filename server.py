@@ -55,6 +55,11 @@ DEFAULT_KV_GROUP_SIZE = int(os.getenv("GLM_KV_GROUP_SIZE", "64"))
 DEFAULT_KV_START = int(os.getenv("GLM_KV_START", "0"))
 DEFAULT_MAX_KV_SIZE = _optional_int(os.getenv("GLM_MAX_KV_SIZE"))
 DEFAULT_PROMPT_CACHE_SIZE = int(os.getenv("GLM_PROMPT_CACHE_SIZE", "0"))
+PROMPT_CACHE_DEBUG = os.getenv("GLM_PROMPT_CACHE_DEBUG", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 DEBUG_HTTP = os.getenv("GLM_DEBUG_HTTP", "0").lower() in {"1", "true", "yes"}
 DEBUG_HTTP_MAX_BYTES = int(os.getenv("GLM_DEBUG_HTTP_MAX_BYTES", "2000"))
 
@@ -310,16 +315,18 @@ class LRUPromptCache:
         cache_entry.count -= 1
         return self.CacheEntry(copy.deepcopy(cache_entry.prompt_cache), 1)
 
-    def fetch_nearest_cache(self, model: str, tokens: List[int]) -> Tuple[Optional[List[Any]], List[int]]:
+    def fetch_nearest_cache(
+        self, model: str, tokens: List[int]
+    ) -> Tuple[Optional[List[Any]], List[int], str]:
         result = self._search(model, tokens)
         if result.exact is not None:
             cache_entry = self._extract(result.model, result.exact)
-            return cache_entry.prompt_cache, []
+            return cache_entry.prompt_cache, [], "exact"
 
         if result.shorter is not None:
             cache_entry = self._extract(result.model, result.shorter)
             prefix_len = len(result.shorter)
-            return cache_entry.prompt_cache, tokens[prefix_len:]
+            return cache_entry.prompt_cache, tokens[prefix_len:], "shorter"
 
         if result.longer is not None:
             cache_entry = self._get(result.model, result.longer)
@@ -328,9 +335,9 @@ class LRUPromptCache:
                 prefix = min(len(tokens) - 1, result.common_prefix)
                 num_to_trim = len(result.longer) - prefix
                 _trim_prompt_cache(cache_entry.prompt_cache, num_to_trim)
-                return cache_entry.prompt_cache, tokens[prefix:]
+                return cache_entry.prompt_cache, tokens[prefix:], "longer"
 
-        return None, tokens
+        return None, tokens, "miss"
 
     def insert_cache(self, model: str, tokens: List[int], prompt_cache: List[Any]) -> None:
         if model not in self._cache:
@@ -351,6 +358,9 @@ class LRUPromptCache:
         if len(self._lru) > self.max_size:
             model, tokens = self._lru.popleft()
             self._delete(model, tokens)
+
+    def size(self) -> int:
+        return len(self._lru)
 
 
 def _get_prompt_cache() -> Optional[LRUPromptCache]:
@@ -524,13 +534,14 @@ def _generate_text(
     cache_manager = _get_prompt_cache()
     cache = None
     cache_key = None
+    cache_hit = "disabled"
     rest_tokens: Union[str, List[int]] = prompt
     if cache_manager is not None:
         if prompt_tokens is None:
             prompt_tokens = _encode_prompt_tokens(tokenizer, prompt)
         prompt_tokens = list(prompt_tokens)
         with _prompt_cache_lock:
-            cache, rest_tokens = cache_manager.fetch_nearest_cache(
+            cache, rest_tokens, cache_hit = cache_manager.fetch_nearest_cache(
                 model_name, prompt_tokens
             )
         cache_key = prompt_tokens[:]
@@ -543,6 +554,14 @@ def _generate_text(
             else:
                 cache = make_prompt_cache(model, max_kv_size=params["max_kv_size"])
                 rest_tokens = prompt_tokens
+        if PROMPT_CACHE_DEBUG:
+            logger.info(
+                "Prompt cache %s: prompt_tokens=%s rest_tokens=%s size=%s",
+                cache_hit,
+                len(prompt_tokens),
+                len(rest_tokens),
+                cache_manager.size(),
+            )
 
     chunks: List[str] = []
     for response in stream_generate(
