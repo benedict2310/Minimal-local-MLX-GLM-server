@@ -33,6 +33,17 @@ uvicorn server:app --host 127.0.0.1 --port "$PORT"
 
 If Ollama is already using `11434`, pick another port (example: `PORT=11435`).
 
+If you want to pin a local snapshot path (to avoid new HF revisions changing
+weights), set a public model id plus aliases so client requests keep working:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  GLM_MODEL=$HOME/.cache/huggingface/hub/models--mlx-community--GLM-4.7-Flash-4bit/snapshots/676381a524751b09cdd9c0977e26aca55fdf43d4 \
+  GLM_MODEL_ID=mlx-community/GLM-4.7-Flash-4bit \
+  GLM_MODEL_ALIASES=mlx-community/GLM-4.7-Flash-4bit,glm-4.7-flash:latest \
+  uvicorn server:app --host 127.0.0.1 --port "$PORT"
+```
+
 The first request will download the model into your Hugging Face cache. If you want
 to pre-download it:
 
@@ -89,6 +100,10 @@ curl -N http://127.0.0.1:${PORT:-11434}/api/generate \
   -H 'Content-Type: application/json' \
   -d '{"model":"mlx-community/GLM-4.7-Flash-4bit","prompt":"Write a haiku about macOS.","stream":true}'
 ```
+
+Note: `/api/generate` returns the raw completion, which can include template
+artifacts for chat-tuned models. Prefer `/api/chat` or `/v1/chat/completions`
+for clean assistant content.
 
 Chat:
 
@@ -162,7 +177,11 @@ see 422 errors, use `openai-completions` as shown above.
 
 ## Configuration
 
-- `GLM_MODEL`: model id (default `mlx-community/GLM-4.7-Flash-4bit`)
+- `GLM_MODEL`: model id or local snapshot path (default `mlx-community/GLM-4.7-Flash-4bit`)
+- `GLM_MODEL_ID`: public model id to report in `/api/tags` and `/v1/models`
+  (default `mlx-community/GLM-4.7-Flash-4bit`)
+- `GLM_MODEL_ALIASES`: comma-separated ids that map to `GLM_MODEL` (useful when
+  clients send `glm-4.7-flash:latest` while you pin a local snapshot)
 - `GLM_MAX_TOKENS`: max new tokens (default `256`)
 - `GLM_TEMPERATURE`: default temperature (default `0.7`)
 - `GLM_TOP_P`: default top-p (default `0.9`)

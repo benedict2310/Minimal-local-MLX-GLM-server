@@ -30,5 +30,7 @@
 
 ## Configuration & Security Notes
 - Model selection is driven by `GLM_MODEL` (default: `mlx-community/GLM-4.7-Flash-4bit`).
-- The first run downloads model weights into the Hugging Face cache.
+- `GLM_MODEL_ID` controls the public model id reported by `/api/tags` and `/v1/models`.
+- `GLM_MODEL_ALIASES` maps request model ids to `GLM_MODEL` (useful when pinning a local snapshot).
+- The first run downloads model weights into the Hugging Face cache unless offline flags are set.
 - The server binds to localhost only by default; avoid exposing it publicly without auth.

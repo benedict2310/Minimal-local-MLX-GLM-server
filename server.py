@@ -13,7 +13,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 
-DEFAULT_MODEL = os.getenv("GLM_MODEL", "mlx-community/GLM-4.7-Flash-4bit")
+DEFAULT_MODEL_ID = os.getenv("GLM_MODEL_ID", "mlx-community/GLM-4.7-Flash-4bit")
+DEFAULT_MODEL_PATH = os.getenv("GLM_MODEL", DEFAULT_MODEL_ID)
+MODEL_ALIASES = {DEFAULT_MODEL_ID}
+_alias_env = os.getenv("GLM_MODEL_ALIASES")
+if _alias_env:
+    MODEL_ALIASES.update(alias.strip() for alias in _alias_env.split(",") if alias.strip())
 DEFAULT_MAX_TOKENS = int(os.getenv("GLM_MAX_TOKENS", "256"))
 DEFAULT_TEMPERATURE = float(os.getenv("GLM_TEMPERATURE", "0.7"))
 DEFAULT_TOP_P = float(os.getenv("GLM_TOP_P", "0.9"))
@@ -202,7 +207,11 @@ def _truncate_bytes(value: bytes, limit: int) -> str:
 
 
 def _get_model_name(requested: Optional[str]) -> str:
-    return requested or DEFAULT_MODEL
+    if requested:
+        if requested in MODEL_ALIASES and DEFAULT_MODEL_PATH != DEFAULT_MODEL_ID:
+            return DEFAULT_MODEL_PATH
+        return requested
+    return DEFAULT_MODEL_PATH
 
 
 def _get_options(opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -283,50 +292,27 @@ def _build_chat_prompt(
 def _generate_text(prompt: str, model_name: str, params: Dict[str, Any]) -> str:
     model, tokenizer = _load_model(model_name)
 
-    from mlx_lm import generate
-    import inspect
+    from mlx_lm.generate import stream_generate
+    from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
-    def run_with_kwargs(candidate_kwargs: Dict[str, Any]) -> str:
-        return generate(model, tokenizer, prompt, **candidate_kwargs)
+    sampler = make_sampler(temp=params["temperature"], top_p=params["top_p"])
+    logits_processors = None
+    if params["repetition_penalty"] not in (None, 1.0):
+        logits_processors = make_logits_processors(
+            repetition_penalty=params["repetition_penalty"]
+        )
 
-    # Newer mlx-lm versions use a sampler callable instead of temperature/top_p args.
-    try:
-        from mlx_lm.generate import generate_step
-        step_params = inspect.signature(generate_step).parameters
-    except Exception:
-        step_params = {}
-
-    if "sampler" in step_params:
-        try:
-            from mlx_lm.sample_utils import make_sampler
-
-            sampler = make_sampler(temp=params["temperature"], top_p=params["top_p"])
-            kwargs = {"max_tokens": params["max_tokens"], "sampler": sampler}
-            if "max_tokens" not in step_params and "max_new_tokens" in step_params:
-                kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
-            filtered = {key: value for key, value in kwargs.items() if key in step_params}
-            output = run_with_kwargs(filtered)
-        except TypeError:
-            pass
-
-    kwargs = {
-        "max_tokens": params["max_tokens"],
-        "temperature": params["temperature"],
-        "top_p": params["top_p"],
-        "repetition_penalty": params["repetition_penalty"],
-    }
-    signature = inspect.signature(generate).parameters
-    if "max_tokens" not in signature and "max_new_tokens" in signature:
-        kwargs["max_new_tokens"] = kwargs.pop("max_tokens")
-
-    try:
-        output = run_with_kwargs(kwargs)
-    except TypeError:
-        fallback = {"max_tokens": params["max_tokens"]}
-        if "max_tokens" not in signature and "max_new_tokens" in signature:
-            fallback["max_new_tokens"] = fallback.pop("max_tokens")
-        output = run_with_kwargs(fallback)
-    return output
+    chunks: List[str] = []
+    for response in stream_generate(
+        model,
+        tokenizer,
+        prompt,
+        max_tokens=params["max_tokens"],
+        sampler=sampler,
+        logits_processors=logits_processors,
+    ):
+        chunks.append(response.text)
+    return "".join(chunks)
 
 
 def _resolve_params(
@@ -656,7 +642,7 @@ async def api_version():
 
 @app.get("/api/tags")
 async def api_tags():
-    model_name = DEFAULT_MODEL
+    model_name = DEFAULT_MODEL_ID
     info = ModelInfo(
         name=model_name,
         modified_at=_now_iso(),
@@ -674,7 +660,7 @@ async def api_tags():
 
 @app.get("/v1/models")
 async def openai_models():
-    model_name = DEFAULT_MODEL
+    model_name = DEFAULT_MODEL_ID
     created = _now_unix()
     return {
         "object": "list",
