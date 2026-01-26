@@ -65,7 +65,7 @@ DEBUG_HTTP_MAX_BYTES = int(os.getenv("GLM_DEBUG_HTTP_MAX_BYTES", "2000"))
 
 app = FastAPI(title="local-glm-ollama")
 logger = logging.getLogger("local-glm")
-if DEBUG_HTTP:
+if DEBUG_HTTP or PROMPT_CACHE_DEBUG:
     logging.basicConfig(level=logging.INFO)
 
 _model = None
