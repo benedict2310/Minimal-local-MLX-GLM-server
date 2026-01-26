@@ -47,8 +47,12 @@ def main() -> int:
     host = env.pop("HOST", "127.0.0.1")
     port = env.pop("PORT", "11436")
 
+    project_root = Path(__file__).resolve().parents[1]
+    venv_python = project_root / ".venv" / "bin" / "python"
+    python_bin = str(venv_python) if venv_python.exists() else sys.executable
+
     cmd = [
-        sys.executable,
+        python_bin,
         "-m",
         "uvicorn",
         "server:app",
